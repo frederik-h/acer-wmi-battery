@@ -7,6 +7,8 @@ Users have reported that the driver works on the following Acer laptops:
 - Aspire 3
   - A315-24PT https://github.com/frederik-h/acer-wmi-battery/issues/65
   - A315-44P https://github.com/frederik-h/acer-wmi-battery/issues/116
+  - A315-58 (BIOS V1.35) health mode verified to stop charging at 80%,
+    see docs/A315-58-ANALYSIS.md
   - A315-59 https://github.com/frederik-h/acer-wmi-battery/issues/85
   - A315-510P https://github.com/frederik-h/acer-wmi-battery/issues/73
 - Aspire 5

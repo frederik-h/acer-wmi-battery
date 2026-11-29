@@ -124,6 +124,12 @@ method 19: returned 4 bytes: cc 0b 00 00 -> 3020 dK = 28.9 C
 - Herhangi bir yan etki gözlenmedi: BAT1 durumu `Charging` olarak kaldı.
 - Sonuç: **T1 geçti.** T2'ye (health mode yazma testi) geçmek için kullanıcının açık onayı gerekiyor.
 
+### 3.3 T2 sonuçları (2026-11-29)
+
+- 14:18:58: `health_mode` 1 yapıldı. Firmware dönüş kodu 0, geri okunan değer 1.
+- Şarj AC bağlıyken %46'dan devam etti ve 15:44:35'te **%80'de `Not charging` durumuna geçti** (akım 0.34 A'e düştü).
+- Sonuç: **A315-58'de health mode gerçekten uygulanıyor.** A315-56'da bildirilen "ayar kabul ediliyor ama etkisi yok" sorunu bu modelde yok.
+
 ## 4. Güvenli doğrulama test planı
 
 Her aşama bir öncekinin olumlu sonucuna bağlı. Bir aşama başarısız olursa durulur.
