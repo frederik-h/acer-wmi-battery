@@ -34,8 +34,7 @@ make
 DKMS rebuilds the module automatically for every installed kernel
 (kernels built with clang, e.g. CachyOS, are detected automatically):
 ```
-make clean && sudo cp -r . /usr/src/acer-wmi-battery-0.2.0
-sudo dkms install acer-wmi-battery/0.2.0
+sudo ./tools/dkms-install.sh
 ```
 The module is loaded automatically at boot on laptops that expose the
 battery WMI interface. It does not change any setting unless asked to.

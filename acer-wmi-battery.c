@@ -17,6 +17,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
@@ -47,6 +48,10 @@
  * single battery for now.
  */
 #define ACER_BATTERY_INDEX	0x1
+
+/* Wait up to 10 s for the firmware to become ready at boot. */
+#define PROBE_RETRIES		20
+#define PROBE_RETRY_MS		500
 
 /* Information index taken from the "Smart Battery Data Specification". */
 #define SBS_TEMPERATURE		0x8
@@ -366,6 +371,7 @@ static int acer_battery_probe(struct wmi_device *wdev, const void *context)
 	struct get_battery_health_control_status_output status;
 	struct device *dev = &wdev->dev;
 	struct acer_battery *bat;
+	unsigned int tries;
 	int err;
 
 	bat = devm_kzalloc(dev, sizeof(*bat), GFP_KERNEL);
@@ -380,9 +386,27 @@ static int acer_battery_probe(struct wmi_device *wdev, const void *context)
 
 	mutex_lock(&bat->lock);
 
-	err = acer_battery_get_status(bat, &status);
+	/*
+	 * Early during boot the firmware may report no functions (seen on
+	 * the Aspire A315-58), although it reports them a few seconds later.
+	 * Retry for a bounded time; the probe runs asynchronously, so this
+	 * does not delay the boot.
+	 */
+	for (tries = 0; ; tries++) {
+		err = acer_battery_get_status(bat, &status);
+		if (!err && (status.uFunctionList & (HEALTH_MODE | CALIBRATION_MODE)))
+			break;
+		if (tries >= PROBE_RETRIES)
+			break;
+		mutex_unlock(&bat->lock);
+		msleep(PROBE_RETRY_MS);
+		mutex_lock(&bat->lock);
+	}
 	if (err)
 		goto unlock;
+	if (tries)
+		dev_info(dev, "firmware ready after %u ms\n",
+			 tries * PROBE_RETRY_MS);
 
 	bat->function_list = status.uFunctionList &
 			     (HEALTH_MODE | CALIBRATION_MODE);
@@ -424,6 +448,7 @@ static struct wmi_driver acer_battery_driver = {
 	.driver = {
 		.name = "acer-wmi-battery",
 		.dev_groups = acer_battery_groups,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.id_table = acer_battery_id_table,
 	.probe = acer_battery_probe,
