@@ -1,115 +1,79 @@
-# Acer Aspire A315-58: Pil Koruma Sürücüsü — Analiz ve Teknik Tasarım
+# Acer Aspire A315-58: Battery Health Driver — Analysis and Design
 
-Durum: **Analiz aşaması. Henüz hiçbir WMI metodu çağrılmadı, hiçbir ayar değiştirilmedi.**
-Tarih: 2026-11-29
+Status: **Verified. Health mode works on the A315-58 (charging stops at 80%).**
+Date: 2026-11-29
 
 ---
 
-## 1. Sistemden toplanan bilgiler (salt okunur, root gerekmeden)
+## 1. System information (read-only, collected without root)
 
-| Öğe | Değer |
+| Item | Value |
 |---|---|
 | DMI | Acer / Aspire A315-58 / board `Camellia_TL` (Intel Tiger Lake) |
 | BIOS / EC | V1.35 (07/10/2023), EC firmware 1.35 |
-| Kernel | 7.2.11-arch1-1 (`linux-headers 7.2.11` kurulu ✔; ayrıca `linux-cachyos-headers 7.3.0` da var) |
-| DKMS | 3.4.4 kurulu ✔ |
-| WMI cihazı | `79772EC5-04B1-4BFD-843C-61E7F77B6CC9-4`, `object_id=BE` → ACPI metodu **`WMBE`**, `instance_count=1`, `expensive=0` |
-| Sürücü bağlı mı | **Hayır**: GUID hiçbir sürücüye bağlı değil, `modules.alias` içinde de karşılığı yok (çekirdekte bu GUID için bir sürücü yok) |
-| BAT1 | COSMX AP20CBL, Li-ion; `charge_control_end_threshold`, `charge_types` ve `charge_behaviour` dosyaları yok |
-| Yüklü modüller | `acer_wmi`, `wmi_bmof`, `wmi` (acer_wmi bu GUID'i kullanmıyor; çakışma yok) |
-| Binary MOF | 3 adet (`...-12`: 12839 B, `-15`, `-17`); sadece root okuyabiliyor |
-| Firmware uyarısı | `WMBF method block execution control method not found`: başka bir GUID'le ilgili, zararsız |
+| Kernels | 7.2.11-arch1-1, 7.3.0-4-cachyos (clang), 6.18.55-2-cachyos-lts |
+| WMI device | `79772EC5-04B1-4BFD-843C-61E7F77B6CC9-4`, `object_id=BE` → ACPI method **`WMBE`**, `instance_count=1`, `expensive=0` |
+| Bound driver | None before this work. No in-tree driver matches this GUID (`modules.alias`) |
+| BAT1 | COSMX AP20CBL, Li-ion. No `charge_control_end_threshold`, `charge_types` or `charge_behaviour` |
+| Loaded modules | `acer_wmi`, `wmi_bmof`, `wmi`. `acer_wmi` does not use this GUID, so there is no conflict |
+| Firmware warning | `WMBF method block execution control method not found`: unrelated GUID, harmless |
 
-**Ne biliyoruz:** Arayüzün varlığı doğrulandı (GUID, method-type ve ACPI'ye `WMBE` olarak bağlı).
-**Ne bilmiyoruz:** `WMBE`'nin 19/20/21 numaralı metot kimliklerini gerçekten işleyip işlemediği ve tampon formatları. Bu sorular ancak DSDT/SSDT disassembly ile cevaplanabilir; bu da root gerektiriyor (bkz. §4, Aşama T0).
+## 2. Analysis of the original driver (`acer-wmi-battery.c`)
 
-## 2. Mevcut sürücünün analizi (`acer-wmi-battery.c`, 396 satır)
+### 2.1 Protocol (reverse-engineered from Acer Care Center)
 
-### 2.1 Protokol (Acer Care Center'dan tersine mühendislikle çıkarılmış)
-
-| Metot ID | İşlev | Giriş | Beklenen çıkış |
+| Method ID | Function | Input | Expected output |
 |---|---|---|---|
-| 19 | GetBatteryInformation | `u32 index, u32 battery` (8 B); index 0x8 = sıcaklık (SBS) | 4 B, `le32` |
+| 19 | GetBatteryInformation | `u32 index, u32 battery` (8 B). Index 0x8 = temperature (SBS) | 4 B, `le32` |
 | 20 | GetBatteryHealthControlStatus | `{BatteryNo=1, FunctionQuery=1, rsv[2]}` (4 B) | 8 B: `FunctionList`, `Return[2]`, `FunctionStatus[5]` |
-| 21 | SetBatteryHealthControl | `{BatteryNo=1, FunctionMask, FunctionStatus, rsv[5]}` (8 B) | 4 B bekleniyor (bkz. hata #2) |
+| 21 | SetBatteryHealthControl | `{BatteryNo=1, FunctionMask, FunctionStatus, rsv[5]}` (8 B) | 4 B |
 
-`FunctionList`: bit0 = health mode, bit1 = calibration mode. `FunctionStatus[0]` health durumunu, `FunctionStatus[1]` kalibrasyon durumunu verir.
+`FunctionList`: bit0 = health mode, bit1 = calibration mode. `FunctionStatus[0]` holds the health mode state and `FunctionStatus[1]` the calibration state.
 
-Önemli nokta: Sürücü, özelliğin desteklenip desteklenmediğini firmware'in kendi bildirdiği `FunctionList` bitlerine bakarak anlıyor. Doğru bir yaklaşım bu. Bir DMI beyaz listesi kullanılmıyor, `force` parametresi de yok.
+The original driver decides whether a feature is supported from the `FunctionList` bits reported by the firmware itself. That is the right approach: there is no DMI allowlist and no `force` parameter.
 
-### 2.2 Tespit edilen hatalar ve riskler
+### 2.2 Bugs and risks found
 
-| # | Yer | Sorun | Etki |
+| # | Location | Problem | Impact |
 |---|---|---|---|
-| 1 | `get_battery_health_control_status` | `ret = *(struct ...*)obj->buffer.pointer` uzunluk kontrolünden **önce** yapılıyor | Firmware 8 B'tan kısa tampon döndürürse sınır dışı okuma olur. A315-58 gibi henüz doğrulanmamış bir modelde gerçek bir risk |
-| 2 | `set_battery_health_control` | Çıkış struct'ı 2 B, kontrol ise `length != 4`; ayrıca `uReturn` hiç kontrol edilmiyor | Firmware "başarısız" dese bile sürücü başarılı sayıyor. 2 B dönerse yine sınır dışı okuma |
-| 3 | `get_..._status` | `uReturn[2]` (firmware hata kodu) yok sayılıyor | Desteklenmeyen bir çağrının dönüşü geçerli veri gibi okunabilir |
-| 4 | `health_mode_store` / `calibration_mode_store` | Özellik yoksa `return 0` dönüyor; set hatası da yok sayılıp `count` dönüyor | `echo` sonsuz döngüye girebilir; başarısız yazma başarılı görünür. "Desteklenmeyeni destekleniyormuş gibi gösterme" kuralına aykırı |
-| 5 | `acer_battery_init` | `enable_health_mode` parametresi, özelliğin desteklendiği **kontrol edilmeden önce** set çağrısı yapıyor | Bilinmeyen firmware'e doğrulamadan yazma. Güvenlik gereksinimine aykırı |
-| 6 | `module_param(..., S_IWUSR...)` | Parametre çalışma anında yazılabilir ama yazılması hiçbir etki yapmıyor | Yanıltıcı arayüz |
-| 7 | `wmi_driver` | `id_table` ve `probe` yok (tablo tanımlanmış ama kullanılmıyor); GUID tabanlı eski `wmi_evaluate_method()`/`wmi_has_guid()` API'si kullanılıyor | Cihaz sürücüye hiç bağlanmıyor; sysfs `/sys/bus/wmi/drivers/...` altında global. Modern WMI API'si (`wmidev_evaluate_method`) ve upstream'e kabul açısından uygun değil |
-| 8 | Global `battery_status`, kilit yok | Eşzamanlı yazmalarda yarış durumu oluşabilir | Küçük ama gerçek |
-| 9 | `update_state` | Hata dönüşünü yok sayıyor, eski değeri tutuyor | Sysfs bayat değer gösterebilir |
-| 10 | `calibration_mode` yazılabilir | Kalibrasyonu başlatıyor | Proje gereksinimi: test amacıyla başlatılmamalı. Varsayılan olarak salt okunur olmalı |
-| 11 | `*_show` | `sprintf` kullanılıyor | `sysfs_emit` kullanılmalı (kozmetik) |
-| 12 | Makefile | DKMS yok, `dkms.conf` `.gitignore`'da | Kurulum hedefleri karşılanmıyor |
+| 1 | `get_battery_health_control_status` | `ret = *(struct ...*)obj->buffer.pointer` runs **before** the length check | Out-of-bounds read if the firmware returns fewer than 8 bytes. A real risk on unverified models |
+| 2 | `set_battery_health_control` | The output struct is 2 B but the check is `length != 4`, and `uReturn` is never checked | A firmware failure is reported as success. Out-of-bounds read if 2 B are returned |
+| 3 | `get_..._status` | `uReturn[2]` (firmware error code) is ignored | The result of an unsupported call can be read as valid data |
+| 4 | `health_mode_store` / `calibration_mode_store` | Return `0` when the feature is missing, and ignore set errors | `echo` can loop forever, and failed writes look successful |
+| 5 | `acer_battery_init` | `enable_health_mode` writes **before** support is checked | Writes to unknown firmware without verification |
+| 6 | `module_param(..., S_IWUSR...)` | The parameter is writable at runtime but writing it has no effect | Misleading interface |
+| 7 | `wmi_driver` | No `id_table` or `probe` (the table is defined but unused). Uses the deprecated GUID-based `wmi_evaluate_method()` / `wmi_has_guid()` | The device never binds. sysfs is global under `/sys/bus/wmi/drivers/...` |
+| 8 | Global `battery_status`, no lock | Concurrent writes can race | Small but real |
+| 9 | `update_state` | Ignores errors and keeps the old value | sysfs can show a stale value |
+| 10 | `calibration_mode` is writable | Starts a calibration | Should be read-only by default |
+| 11 | `*_show` | Uses `sprintf` | Should use `sysfs_emit` (cosmetic) |
+| 12 | Makefile | No DKMS support, and `dkms.conf` is in `.gitignore` | No easy install |
 
-### 2.3 Mevcut sürücüyle A315-58'de ne olur?
+## 3. A315-58 compatibility
 
-Modül, yalnızca GUID var diye yüklenir (bizde var). Sonrasında `init_state()` metot 20'yi çağırır:
+Before testing, the evidence was neutral:
 
-- `WMBE` metot 20'yi tanımıyorsa büyük olasılıkla boş/0 veya kısa bir tampon döner. Bu durumda ya `-EIO` alınır ya da hata #1 yüzünden **çöp okunur**.
-- Tanıyorsa `available modes: health mode[, calibration mode]` mesajı basılır.
+- The same family has working models (A315-59, A315-510P, A315-24PT, A315-44P).
+- The A315-56 (Ice Lake, the generation before the A315-58) is reported as not working (issue #94: the setting is accepted but has no effect).
 
-A315-56 sahibinin "modül yükleniyor ama etkisi yok" raporu (issue #94; log paylaşılmamış) bu belirsizliğin pratikte yaşandığını gösteriyor. Olası nedenler: firmware'in set çağrısını reddetmesi (hata #2 yüzünden gizleniyor) ya da EC'nin bayrağı kabul edip uygulamaması.
+### 3.1 T0: static ACPI analysis (SSDT10)
 
-## 3. A315-58 uyumluluk değerlendirmesi
-
-Kanıtlar:
-
-- ✔ GUID mevcut ve doğru ACPI nesnesine (`WMBE`) bağlı. Arayüz en azından bildirilmiş.
-- ✔ Aynı aileden A315-59 (Alder Lake) ve A315-510P çalışıyor. A315-24PT ve A315-44P (AMD) de çalışıyor.
-- ✘ A315-56 (Ice Lake, A315-58'den bir önceki nesil Intel) çalışmıyor.
-- A315-58 (Tiger Lake, 2021) bu iki nesil arasında kalıyor. Yani **ne olumlu ne olumsuz bir öncül var; sonuç ancak DSDT ile netleşir.**
-
-**Karar kriteri (DSDT'de `WMBE` içinde aranacaklar):**
-
-1. `Arg1 == 0x13/0x14/0x15` (19/20/21) dalları var mı?
-2. Metot 20 dalı yalnızca EC alanlarını **okuyor** mu (yazma yok)? Varsa hangi EC alanlarını okuyor (ör. `BHMS`, `CHGL` gibi)?
-3. Metot 21 dalı health bayrağını hangi EC alanına yazıyor ve dönüş tamponunun boyutu ne?
-4. Dönüş tampon boyutları sürücüdeki 4/8/4 B ile uyuşuyor mu?
-5. MOF'ta (bmof `-12`, 12 KB) `GetBatteryHealthControlStatus` ve benzeri metot imzaları var mı?
-
-Senaryolar:
-
-| DSDT bulgusu | Karar |
-|---|---|
-| 19/20/21 dalları var, formatlar eşleşiyor | Mevcut sürücü, hatalar düzeltilerek kullanılır. A315-58 için kod değişikliği gerekmez; MODELS.md'ye eklenir |
-| Dallar var ama formatlar veya bitler farklı | Mevcut sürücüye A315-58 için bir quirk eklenir (DMI eşleşmesi ve doğrulanmış format) |
-| Dallar yok, ama EC'de şarj sınırı alanı başka bir yoldan erişilebilir | Ayrı bir mekanizma gerekir. **Bu proje kapsamında EC'ye doğrudan yazılmaz**, ayrıca değerlendirilir |
-| Hiçbir iz yok | Firmware desteklemiyor. Sürücü bunu dürüstçe raporlar (`-ENODEV`), özellik varmış gibi gösterilmez |
-
-### 3.1 T0 sonuçları (2026-11-29, SSDT10)
-
-`WMBE` (SSDT10.dsl:3216) özeti:
+`WMBE` (SSDT10.dsl:3216) in short:
 
 ```
 CTID = 0x4542            // "BE"
-WSMI(Arg1, Arg2)         // MTID = metot ID, WMIB = giriş tamponu, 0xD0 -> SMI portu
+WSMI(Arg1, Arg2)         // MTID = method ID, WMIB = input buffer, 0xD0 -> SMI port
 Case 0x13: BEBI = WMIB -> Return (4 B)
 Case 0x14: BEGB = WMIB -> Return (8 B)
 Case 0x15: BESB = WMIB -> Return (4 B)
 ```
 
-Sonuçlar:
+- **Methods 19, 20 and 21 are handled.** The returned buffer sizes (4/8/4 B) match the driver **exactly**.
+- The real work is done by **BIOS SMM** (SMI `0xD0`), not by ACPI. The EC fields are not visible in ACPI, so it cannot be proven statically that method 20 only reads or what method 21 writes. Other Acer models supported by this driver use the same layout (WMID SMI mailbox).
+- The second `Switch` block is dead code: the first one always returns.
+- Method 21 returns 4 B. The driver's `set_battery_health_control_output` struct (2 B) was wrong; the `length != 4` check was right.
 
-- **19, 20 ve 21 dalları mevcut.** Dönüş boyutları 4/8/4 B ve sürücünün beklediğiyle **birebir aynı**. Kriter 1, 4 ve 5 (MOF hariç) olumlu.
-- Asıl işlemi ACPI değil, **BIOS SMM** (SMI `0xD0`) yapıyor. EC alanları ACPI'de görünmüyor. Bu yüzden kriter 2 ve 3 (metot 20'nin yalnızca okuduğu ve metot 21'in neyi yazdığı) statik analizle **kanıtlanamaz**. Bu yapı, sürücünün çalıştığı diğer Acer modelleriyle aynı (WMID SMI mailbox).
-- İkinci `Switch` bloğu ölü kod: ilkinde zaten `Return` var, oraya hiç ulaşılmıyor.
-- Metot 21'in dönüşü 4 B. Sürücüdeki `set_battery_health_control_output` struct'ı (2 B) yanlış tanımlanmış; `length != 4` kontrolü ise doğru.
-- Sonuç: **ACPI katmanı uyumlu.** Geriye kalan tek belirsizlik SMM davranışı. Bu ancak T1'deki salt okunur çağrıyla görülebilir.
-
-### 3.2 T1 sonuçları (2026-11-29 14:12, `probe/acer-wmi-battery-probe.ko`)
+### 3.2 T1: read-only WMI calls (`probe/acer-wmi-battery-probe.ko`)
 
 ```
 method 20: returned 8 bytes: 03 00 00 00 00 00 00 00
@@ -118,88 +82,83 @@ method 20: returned 8 bytes: 03 00 00 00 00 00 00 00
 method 19: returned 4 bytes: cc 0b 00 00 -> 3020 dK = 28.9 C
 ```
 
-- Dönüş boyutları beklenen değerlerle aynı (8 ve 4 B), firmware dönüş kodu 0.
-- **Firmware health ve calibration modlarını destekliyor** (`function_list` = 0x03). Health mode şu an **kapalı**.
-- Sıcaklık (28.9 °C, pil %39, şarjda) makul. Bu, giriş ve çıkış formatının doğru yorumlandığını gösteriyor.
-- Herhangi bir yan etki gözlenmedi: BAT1 durumu `Charging` olarak kaldı.
-- Sonuç: **T1 geçti.** T2'ye (health mode yazma testi) geçmek için kullanıcının açık onayı gerekiyor.
+- The buffer sizes are as expected and the firmware return code is 0.
+- **The firmware supports health and calibration mode** (`function_list` = 0x03).
+- A plausible temperature (28.9 °C at 39%, charging) shows the input/output format is interpreted correctly.
+- No side effects were observed.
 
-### 3.3 T2 sonuçları (2026-11-29)
+### 3.3 T2: health mode write test
 
-- 14:18:58: `health_mode` 1 yapıldı. Firmware dönüş kodu 0, geri okunan değer 1.
-- Şarj AC bağlıyken %46'dan devam etti ve 15:44:35'te **%80'de `Not charging` durumuna geçti** (akım 0.34 A'e düştü).
-- Sonuç: **A315-58'de health mode gerçekten uygulanıyor.** A315-56'da bildirilen "ayar kabul ediliyor ama etkisi yok" sorunu bu modelde yok.
+- 14:18:58: `health_mode` set to 1. Firmware return code 0, read-back value 1.
+- On AC, charging continued from 46% and at 15:44:35 **switched to `Not charging` at 80%**.
+- While held at 80% on AC, the battery current was ~0 and the stored charge did not change over 90 s, so the system runs from AC and the battery is idle. The level drifted from 80% to 78% over two hours (normal Li-ion relaxation); the firmware then tops it up again.
+- Result: **health mode is really applied on the A315-58.** The A315-56 problem ("accepted but no effect") does not occur on this model.
 
-## 4. Güvenli doğrulama test planı
+### 3.4 T3: persistence and boot
 
-Her aşama bir öncekinin olumlu sonucuna bağlı. Bir aşama başarısız olursa durulur.
+- Health mode **stays on after a reboot.** The firmware remembers it, so it does not need to be restored at boot.
+- In one of two boots, the driver was probed ~3.7 s after boot and method 20 returned `function_list=0` (no features). Loading it again a few minutes later worked. The driver now probes asynchronously and retries for up to 10 s. After this change the driver came up correctly at boot.
 
-**T0: Pasif analiz (firmware'e hiçbir çağrı yapılmaz)**
+## 4. Safe verification test plan
+
+Each stage only starts if the previous one succeeded.
+
+**T0: passive analysis (no firmware calls)**
 
 ```
 sudo pacman -S acpica
 sudo ./tools/a315-58-probe.sh
 ```
 
-Script tabloları kopyalar, `iasl` ile disassemble eder, `WMBE` gövdesini çıkarır ve MOF'u çözer (`bmf2mof` kuruluysa). §3'teki 5 soru bu çıktıyla cevaplanır.
+The script copies the ACPI tables, disassembles them with `iasl`, extracts the `WMBE` body and decodes the MOF (if `bmf2mof` is installed).
 
-**T1: Tek salt okunur WMI çağrısı.** Yalnızca T0'da metot 20'nin yan etkisiz olduğu doğrulandıktan sonra yapılır.
-- Sadece metot 20 (status query) ve metot 19 (sıcaklık) çağrılır. Bu iş için düzeltilmiş sürücü kullanılır: tüm yazma yolları kapalı, ham tampon `dev_dbg`/`dev_info` ile loglanır.
-- Beklenen: 8 B tampon, `Return` = 0, `FunctionList` bit0 = 1.
-- Sıcaklık okuması `BAT1`/`hwmon2` değeriyle makul ölçüde tutarlı olmalı (protokolün doğru yorumlandığına dair çapraz kontrol).
+**T1: read-only WMI calls.** Only once T0 shows that methods 19/20 are handled.
+- Use the probe module: it calls only methods 20 and 19, never writes, logs the raw buffers and is never auto-loaded.
+- Expected: 8 B buffer, `Return` = 0, `FunctionList` bit0 = 1, and a plausible temperature.
 
-**T2: Health mode yazma testi.** Yalnızca senin açık onayınla yapılır.
-- Ön koşul: T1'de `FunctionList` bit0 = 1 olmalı. Mevcut değer kaydedilir, böylece eski hale dönmek mümkün olur.
-- Pil %80'in altındayken health mode açılır. `FunctionStatus[0]` = 1 okunmalı ve `Return` = 0 olmalı.
-- Gözlem: şarj ~%80'de durmalı (`status` → `Not charging`). Bilinen davranış: %80'in üstündeyken açılırsa pil deşarj edilmez.
-- Kapatılır, şarjın %100'e devam ettiği gözlenir.
-- **Kalibrasyon (bit1) hiçbir aşamada yazılmaz.**
+**T2: health mode write.** Only with the owner's explicit consent.
+- Requires `FunctionList` bit0 = 1 from T1. Record the current value so it can be restored.
+- Enable health mode below 80%. The driver reads the state back after the write.
+- Expect charging to stop at ~80% (`status` → `Not charging`). Known behaviour: if enabled above 80%, the battery is not discharged.
+- **Calibration (bit1) is never written in any stage.**
 
-**T3: Kalıcılık.** Reboot, soğuk açılış ve AC çıkar/tak sonrasında ayarın firmware tarafından korunup korunmadığı kontrol edilir. Sonuç, açılışta ayarın geri yüklenmesine gerek olup olmadığını belirler.
+**T3: persistence.** Check the setting after a reboot, a cold boot and AC unplug/replug.
 
-## 5. Teknik tasarım: mevcut sürücüde yapılacak değişiklikler
+## 5. Design: changes to the existing driver
 
-Öneri: **yeni bir modül yazmak yerine mevcut sürücüyü düzeltip modernize etmek.** Protokol aynı GUID'i kullanıyor; ayrı bir sürücü ancak T0 "format farklı" çıkarsa düşünülür, o durumda bile quirk yaklaşımı yeterli olabilir.
+The existing driver was fixed and modernised instead of writing a new module: the protocol and GUID are the same, and the A315-58 needs no model-specific code.
 
-### 5.1 Değişecek bölümler
+### 5.1 Changes
 
-| Bölüm | Değişiklik |
+| Area | Change |
 |---|---|
-| Sürücü modeli | `wmi_driver`'a `id_table` + `probe`/`remove` eklenecek; `wmidev_evaluate_method(wdev, 0, id, ...)` kullanılacak; durum `struct acer_battery_priv` içinde `devm_kzalloc` ile tutulacak, `mutex` ile korunacak. `wmi_has_guid` init kontrolü kaldırılacak (modalias ile otomatik eşleşme yeterli) |
-| Tampon ayrıştırma | Her çağrıda önce `type == ACPI_TYPE_BUFFER` ve `length >= sizeof(struct)` kontrol edilecek, sonra `memcpy` yapılacak (hata #1, #2) |
-| Firmware dönüş kodu | `Return`/`uReturn` ≠ 0 → `-EIO` (ya da `-EOPNOTSUPP`); ham değer loglanacak (hata #2, #3) |
-| Yeniden okuma doğrulaması | Set sonrası metot 20 tekrar okunacak; istenen değer görülmezse `-EIO` dönülecek (A315-56 tipi "sessizce etkisiz" durumunu yakalamak için) |
-| `store` dönüşleri | Desteklenmiyorsa `-EOPNOTSUPP`, hata varsa `-EIO`; ayrıca attribute'un kendisi `is_visible` ile gizlenecek (hata #4) |
-| `enable_health_mode` | Kaldırılacak. Gerekirse, destek doğrulandıktan *sonra* uygulanacak ve `0444` olacak (hata #5, #6). Varsayılan: hiçbir ayara dokunulmaz |
-| `calibration_mode` | Varsayılan olarak **salt okunur**. Yazma yalnızca `allow_calibration=1` gibi bilinçli bir opt-in parametresiyle açılacak (hata #10) |
-| Debug | `dev_dbg` ile ham giriş/çıkış dump'ı (`dyndbg` ile açılabilir). T1 için gerekli |
-| Sıcaklık | Mevcut haliyle korunacak (`sysfs_emit` + hata kontrolü) |
+| Driver model | `wmi_driver` with `id_table`, `probe` and `MODULE_DEVICE_TABLE`. Uses `wmidev_evaluate_method()`. State lives in a per-device `struct acer_battery` with a `mutex` |
+| Buffer parsing | Type and `length` are checked before anything is copied (bugs #1, #2) |
+| Firmware return code | `Return` / `uReturn` ≠ 0 → `-EIO`, and the raw value is logged (bugs #2, #3) |
+| Read-back | After a write, method 20 is read again. If the requested state is not reported, `-EIO` is returned (catches the A315-56 "silently ignored" case) |
+| `store` results | `-EOPNOTSUPP` or `-EIO` on failure. Attributes are hidden with `is_visible` when the firmware does not report the feature (bug #4) |
+| `enable_health_mode` | Kept for compatibility, but applied only after support is confirmed. Mode `0444` (bugs #5, #6). Default: nothing is changed |
+| `calibration_mode` | **Read-only** by default. Writable only with `allow_calibration=1` (bug #10) |
+| Boot | Async probe, with up to 10 s of retries while the firmware reports no functions |
+| Debug | Raw input/output dumps with `dev_dbg` (enable with `dyndbg`) |
+| Temperature | Unchanged maths, plus error checks and `sysfs_emit` |
 
-### 5.2 Kullanıcı arayüzü (sysfs)
+### 5.2 User interface (sysfs)
 
-İki katman:
+- `/sys/bus/wmi/drivers/acer-wmi-battery/*/health_mode` (0/1), `calibration_mode` (read-only by default) and `temperature`. These are device attributes now. Previously they were driver attributes directly under `/sys/bus/wmi/drivers/acer-wmi-battery/`.
+- Planned: the `power_supply` extension API (kernel 6.15+) to expose `charge_types` (`Standard` / `Long_Life`) on `BAT1`, so upower and KDE Plasma can show it.
+- `charge_control_end_threshold` is **not** exposed: the firmware only offers a fixed ~80% on/off switch, and showing an adjustable threshold would be misleading.
 
-1. **Geriye uyumluluk:** `/sys/bus/wmi/devices/<GUID>/health_mode` (0/1), `calibration_mode` (salt okunur), `temperature`. Device attribute'u olur; eski driver-attribute yolu için `README`'de not düşülür.
-2. **Standart arayüz (KDE'nin göreceği yol):** Çekirdek 6.15+ ile gelen `power_supply` extension API'si (`power_supply_register_extension`) kullanılarak `BAT1` üzerinde `charge_types` (`Standard` / `Long_Life`) yayınlanır. Bu arayüz `upower` ve Plasma'nın "pil koruma" ayarıyla uyumlu çalışabilir. Battery hook'u `acpi_battery_hook` ile bağlanır.
-   - Not: `charge_control_end_threshold` **yayınlanmayacak**, çünkü firmware yalnızca sabit ~%80 açık/kapalı sunuyor. Ayarlanabilir eşik varmış gibi göstermek gereksinimlere aykırı olur. Değer salt okunur `80` olarak da gösterilmeyecek; bu yalnızca T2'de gerçek davranış ölçülürse ayrıca değerlendirilir.
+### 5.3 DKMS and loading at boot
 
-### 5.3 DKMS ve açılışta yükleme
+- `dkms.conf` (`AUTOINSTALL=yes`) and `tools/dkms-install.sh`, which removes older versions, installs the module for every kernel with headers, and reloads it.
+- The Makefile detects clang-built kernels (`CONFIG_CC_IS_CLANG=y`, e.g. CachyOS) and builds with `LLVM=1`.
+- **Auto-loading:** `MODULE_DEVICE_TABLE(wmi, ...)` lets udev load the module from the GUID modalias, so no `/etc/modules-load.d` entry is needed.
+- If Secure Boot is enabled, the DKMS module must be signed (MOK). DKMS signs it with `/var/lib/dkms/mok.key`.
 
-- Eklenecek dosyalar: `dkms.conf` (`PACKAGE_NAME=acer-wmi-battery`, `BUILT_MODULE_NAME[0]=acer-wmi-battery`, `DEST_MODULE_LOCATION[0]=/updates/dkms`, `AUTOINSTALL=yes`). `dkms.conf`, `.gitignore`'dan çıkarılacak. Makefile'a `KVER ?=` desteği ve `install`/`dkms-install` hedefleri eklenecek.
-- Hem `linux` hem `linux-cachyos` header'ları kurulu olduğu için DKMS iki çekirdek için de derleyecek.
-- **Otomatik yükleme:** `MODULE_DEVICE_TABLE(wmi, ...)` sayesinde udev, GUID modalias'ını görünce modülü kendisi yükler. `/etc/modules-load.d` gerekmez; T1 öncesinde istenirse `/etc/modprobe.d` ile blacklist edilebilir.
-- **Ayarın açılışta geri yüklenmesi:** Yalnızca T3'te firmware'in ayarı unuttuğu görülürse, modül parametresi yerine bir udev kuralı ya da `systemd-tmpfiles` ile kullanıcının açıkça seçtiği değer yazılır.
-- Secure Boot açıksa DKMS modülünün imzalanması gerekir (MOK). Bu, kurulum dokümanında ayrıca ele alınacak.
+### 5.4 Out of scope (on purpose)
 
-### 5.4 Kapsam dışı (bilinçli olarak)
-
-- `force` / DMI ile uyumluluk kontrolünü atlama.
-- EC registerlarına (`ec_write`) doğrudan erişim.
-- Metot 19/20/21 dışındaki WMI metot kimliklerini deneme.
-- Kalibrasyonu otomatik başlatma.
-
-## 6. Bir sonraki adım
-
-1. `sudo pacman -S acpica` (isteğe bağlı: `bmfdec` AUR'dan)
-2. `sudo ./tools/a315-58-probe.sh`
-3. `summary.txt`, `WMBE.asl` ve `.mof` çıktıları paylaşılır. Bu dosyalarla §3'teki karar verilir ve kod aşamasına (§5.1) geçilir.
+- `force` or skipping compatibility checks.
+- Direct EC register access (`ec_write`).
+- Calling any WMI method ID other than 19/20/21.
+- Starting calibration automatically.
