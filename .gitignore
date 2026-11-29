@@ -49,4 +49,4 @@
 modules.order
 Module.symvers
 Mkfile.old
-dkms.conf
+a315-58-probe-*/

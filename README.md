@@ -29,6 +29,17 @@ cd acer-wmi-battery
 make
 ```
 
+## Installing with DKMS
+
+DKMS rebuilds the module automatically for every installed kernel
+(kernels built with clang, e.g. CachyOS, are detected automatically):
+```
+make clean && sudo cp -r . /usr/src/acer-wmi-battery-0.2.0
+sudo dkms install acer-wmi-battery/0.2.0
+```
+The module is loaded automatically at boot on laptops that expose the
+battery WMI interface. It does not change any setting unless asked to.
+
 ## Using
 
 Loading the module without any parameters does not
@@ -42,7 +53,7 @@ sudo insmod acer-wmi-battery.ko
 
 The charge limit can then be enabled as follows:
 ```
-echo 1 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/health_mode
+echo 1 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/*/health_mode
 ```
 
 Alternatively, you can enable it at module initialization
@@ -53,11 +64,17 @@ sudo insmod acer-wmi-battery.ko enable_health_mode=1
 
 ### Calibration mode
 
+`calibration_mode` is read-only by default. To be able to start
+or stop a calibration, load the module with `allow_calibration=1`:
+```
+sudo insmod acer-wmi-battery.ko allow_calibration=1
+```
+
 Before attempting the battery calibration, connect
 your laptop to a power supply. The calibration mode
 can be started as follows:
 ```
-echo 1 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/calibration_mode
+echo 1 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/*/calibration_mode
 ```
 
 The calibration disables health mode and charges
@@ -69,14 +86,18 @@ the calibration mode should be manually disabled
 since the WMI event that indicates the completion
 of the calibration is not yet handled by the module:
 ```
-echo 0 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/calibration_mode
+echo 0 | sudo tee /sys/bus/wmi/drivers/acer-wmi-battery/*/calibration_mode
 ```
+
+The attributes are only present if the firmware reports the feature
+as available. A write that the firmware rejects, or that does not show
+up when the state is read back, fails with an error.
 
 ### Battery Temperature
 
 The temperature of the battery in millidegree Celsius can be read as follows:
 ```
-cat /sys/bus/wmi/drivers/acer-wmi-battery/temperature
+cat /sys/bus/wmi/drivers/acer-wmi-battery/*/temperature
 ```
 
 ### Related work
