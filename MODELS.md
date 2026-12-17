@@ -21,6 +21,7 @@ Users have reported that the driver works on the following Acer laptops:
   - N3 Urban (EUN314A-51W) https://github.com/frederik-h/acer-wmi-battery/issues/4
 - Aspire Go
   - AG15-42P https://github.com/frederik-h/acer-wmi-battery/issues/114
+  - AG15-71PT
 - Aspire Vero AV15-53P https://github.com/frederik-h/acer-wmi-battery/issues/85
 - Enduro N3 Urban (EUN314A-51W) https://github.com/frederik-h/acer-wmi-battery/issues/4
 - Nitro 5
